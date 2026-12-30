@@ -8,7 +8,9 @@ High-performance futures trading backtesting framework. The performance-critical
 - **Tick-to-bar aggregation** — 1s, 5s, 10s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d intervals
 - **Two backtest modes** — bar-based (vectorized, all bars at once) and tick-based (batched, configurable batch size)
 - **Position tracking** — state machine (Flat → Long/Short → Flat) with position flipping support
-- **Metrics** — Sharpe ratio, max drawdown, profit factor, win rate, per-side breakdowns, equity curve
+- **Order simulation** — stops, targets, limit entries and session exits on 1-minute bars (`simulate_orders`)
+- **Realistic by default** — next-bar fills, slippage, active contract period only, and a check for strategies that use future bars
+- **Metrics** — Sharpe ratio (daily), max drawdown, profit factor, win rate, per-side breakdowns, equity curve
 - **Reporting** — console summary and equity/drawdown chart generation
 
 ## Prerequisites
@@ -22,8 +24,9 @@ High-performance futures trading backtesting framework. The performance-critical
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install maturin numpy matplotlib
-maturin develop
+pip install maturin numpy matplotlib pytest
+maturin develop --release
+pytest
 ```
 
 ## Usage
@@ -51,7 +54,7 @@ class MyStrategy(Strategy):
         # ... strategy logic ...
         return signals.tolist()
 
-results = run_backtest("data/ESU24_FUT_CME.scid", "5m", MyStrategy().on_bars, commission=2.50, point_value=50.0)
+results = run_backtest("data/ESU24_FUT_CME.scid", "5m", MyStrategy().on_bars)
 print_report(results)
 plot_equity(results, title="My Strategy")
 ```
@@ -74,7 +77,7 @@ class MyTickStrategy(Strategy):
         # ... strategy logic ...
         return signals.tolist()
 
-results = run_tick_backtest("data/ESU24_FUT_CME.scid", MyTickStrategy().on_ticks, batch_size=100_000, commission=2.50)
+results = run_tick_backtest("data/ESU24_FUT_CME.scid", MyTickStrategy().on_ticks, batch_size=100_000)
 print_report(results)
 ```
 
@@ -91,10 +94,11 @@ bars  = load_bars("data/ESU24_FUT_CME.scid", "1m")  # aggregated bars
 
 | Function | Description |
 |---|---|
-| `run_backtest(path, interval, callback, commission=0.0, point_value=50.0)` | Run bar-based backtest |
-| `run_tick_backtest(path, callback, batch_size=100000, commission=0.0, point_value=50.0)` | Run tick-based backtest |
+| `run_backtest(path, interval, callback, commission=5.0, point_value=None, slippage_ticks=1.0, trade_window="active", check_lookahead=True)` | Run bar-based backtest |
+| `run_tick_backtest(path, callback, batch_size=100000, commission=5.0, point_value=None, trade_window="active")` | Run tick-based backtest |
+| `simulate_orders(...)` | Simulate orders with stops and targets on 1-minute bars |
 | `load_scid(path)` | Load raw ticks as dict of numpy arrays |
-| `load_bars(path, interval)` | Load aggregated bars as dict of numpy arrays |
+| `load_bars(path, interval, start=None, end=None)` | Load aggregated bars as dict of numpy arrays |
 | `print_report(results)` | Print formatted results to console |
 | `plot_equity(results, title, save_path)` | Save equity curve + drawdown chart |
 
@@ -106,10 +110,10 @@ bars  = load_bars("data/ESU24_FUT_CME.scid", "1m")  # aggregated bars
 | `num_trades` | int | Total number of round-trip trades |
 | `win_rate` | float | Fraction of winning trades |
 | `profit_factor` | float | Gross profit / gross loss |
-| `sharpe_ratio` | float | Risk-adjusted return |
-| `max_drawdown` | float | Largest peak-to-trough decline ($) |
-| `max_drawdown_pct` | float | Largest peak-to-trough decline (%) |
-| `equity_curve` | numpy array | Cumulative P&L per bar/tick |
+| `sharpe_ratio` | float | Annualized from daily profit |
+| `max_drawdown` | float | Largest peak-to-trough decline ($), including open losses within bars |
+| `max_drawdown_pct` | float | The same, as a share of `initial_capital` plus profit at the peak |
+| `equity_curve` | numpy array | Cumulative P&L per bar/tick in the trade window |
 | `trades` | list[dict] | Individual trades with entry/exit times, prices, side, P&L |
 
 ## Project Structure
@@ -121,10 +125,14 @@ src/
   bar.rs         Tick-to-bar aggregation
   engine.rs      Backtest execution (bar and tick modes)
   position.rs    Position state machine and trade recording
+  simulate.rs    Order simulation with stops, targets and session exits
+  calendar.rs    Eastern time and session boundaries
   metrics.rs     Performance metrics computation
 python/
   backtest/
     __init__.py  Public API
+    runner.py    Defaults and lookahead check
+    contracts.py Point values and active contract dates
     strategy.py  Abstract Strategy base class
     report.py    Console reporting and chart generation
   examples/
@@ -135,7 +143,11 @@ data/                      SCID files from Sierra Chart (not included)
 
 ## Conventions
 
-- **Point values**: ES = 50.0, NQ = 20.0 (dollar multiplier per price point)
-- **Commission**: specified per round-trip trade
+- **Fills**: bar signals fill at the next bar's open. Tick signals fill at the next tick, buying at the ask and selling at the bid
+- **Point values**: taken from the file name (ES = 50.0, NQ = 20.0) unless `point_value` is passed
+- **Commission**: specified per round-trip trade, default $5
+- **Slippage**: 1 tick on every buy and sell by default (bar mode)
+- **Trade window**: only while the contract is the most traded one. Pass `trade_window=None` to use the whole file
+- **4h and 1d bars**: start at the 18:00 Eastern session open
 - **SCID prices**: stored as integers x100, converted to float on read
 - **Timestamps**: Unix microseconds internally, Unix seconds in Python

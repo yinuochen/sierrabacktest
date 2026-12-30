@@ -1,3 +1,4 @@
+use crate::calendar::session_day;
 use crate::position::{Side, Trade};
 
 #[derive(Clone, Debug)]
@@ -20,7 +21,25 @@ pub struct BacktestMetrics {
     pub num_short: usize,
 }
 
-pub fn compute_metrics(trades: &[Trade], equity_curve: &[f64]) -> BacktestMetrics {
+/// Account value over time, one point per bar or tick.
+#[derive(Default)]
+pub struct Equity {
+    pub time_us: Vec<i64>,
+    pub close: Vec<f64>,
+    /// Lowest value reached within each point
+    pub worst: Vec<f64>,
+}
+
+impl Equity {
+    pub fn push(&mut self, time_us: i64, close: f64, worst: f64) {
+        self.time_us.push(time_us);
+        self.close.push(close);
+        self.worst.push(worst.min(close));
+    }
+}
+
+/// `max_drawdown_pct` is measured against `initial_capital` plus the profit at the peak.
+pub fn compute_metrics(trades: &[Trade], equity: &Equity, initial_capital: f64) -> BacktestMetrics {
     let num_trades = trades.len();
     if num_trades == 0 {
         return BacktestMetrics {
@@ -88,12 +107,8 @@ pub fn compute_metrics(trades: &[Trade], equity_curve: &[f64]) -> BacktestMetric
     let avg_loss = if num_losses > 0 { -(gross_loss / num_losses as f64) } else { 0.0 };
     let avg_holding_time_secs = (total_holding_us as f64 / num_trades as f64) / 1_000_000.0;
 
-    // Max drawdown from equity curve
-    let (max_drawdown, max_drawdown_pct) = calc_max_drawdown(equity_curve);
-
-    // Sharpe ratio from per-trade returns
-    let trade_pnls: Vec<f64> = trades.iter().map(|t| t.pnl).collect();
-    let sharpe_ratio = calc_sharpe(&trade_pnls);
+    let (max_drawdown, max_drawdown_pct) = calc_max_drawdown(equity, initial_capital);
+    let sharpe_ratio = calc_sharpe(&session_pnls(equity));
 
     BacktestMetrics {
         total_pnl,
@@ -115,44 +130,52 @@ pub fn compute_metrics(trades: &[Trade], equity_curve: &[f64]) -> BacktestMetric
     }
 }
 
-fn calc_max_drawdown(equity: &[f64]) -> (f64, f64) {
-    if equity.is_empty() {
-        return (0.0, 0.0);
-    }
-    let mut peak = equity[0];
+fn calc_max_drawdown(equity: &Equity, initial_capital: f64) -> (f64, f64) {
+    let mut peak = 0.0_f64;
     let mut max_dd = 0.0_f64;
     let mut max_dd_pct = 0.0_f64;
-
-    for &eq in equity {
-        if eq > peak {
-            peak = eq;
-        }
-        let dd = peak - eq;
-        if dd > max_dd {
-            max_dd = dd;
-        }
-        if peak > 0.0 {
-            let dd_pct = dd / peak;
-            if dd_pct > max_dd_pct {
-                max_dd_pct = dd_pct;
-            }
-        }
+    for (&close, &worst) in equity.close.iter().zip(&equity.worst) {
+        let dd = peak - worst;
+        max_dd = max_dd.max(dd);
+        max_dd_pct = max_dd_pct.max(dd / (initial_capital + peak));
+        peak = peak.max(close);
     }
     (max_dd, max_dd_pct * 100.0)
 }
 
-fn calc_sharpe(pnls: &[f64]) -> f64 {
-    if pnls.len() < 2 {
+/// Profit per trading session (18:00 to 18:00 Eastern), including sessions with no trades.
+fn session_pnls(equity: &Equity) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let mut day = i64::MIN;
+    let mut previous_close = 0.0;
+    let mut last = 0.0;
+    for (&t, &close) in equity.time_us.iter().zip(&equity.close) {
+        let d = session_day(t.div_euclid(1_000_000));
+        if d != day {
+            if day != i64::MIN {
+                out.push(last - previous_close);
+                previous_close = last;
+            }
+            day = d;
+        }
+        last = close;
+    }
+    if day != i64::MIN {
+        out.push(last - previous_close);
+    }
+    out
+}
+
+/// Annualized from daily profit, 252 trading days a year.
+fn calc_sharpe(daily: &[f64]) -> f64 {
+    if daily.len() < 2 {
         return 0.0;
     }
-    let n = pnls.len() as f64;
-    let mean = pnls.iter().sum::<f64>() / n;
-    let var = pnls.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    let std = var.sqrt();
-    if std == 0.0 {
+    let n = daily.len() as f64;
+    let mean = daily.iter().sum::<f64>() / n;
+    let var = daily.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    if var == 0.0 {
         return 0.0;
     }
-    // Annualize: assume ~252 trading days, ~20 trades/day as rough approximation
-    // Or just use sqrt(n) for total-period normalization
-    (mean / std) * (252.0_f64).sqrt()
+    mean / var.sqrt() * 252.0_f64.sqrt()
 }

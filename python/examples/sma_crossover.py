@@ -65,7 +65,7 @@ def main():
     print(f"  Data: {scid_path}")
     print()
 
-    results = run_backtest(scid_path, "5m", strategy.on_bars, commission=2.50)
+    results = run_backtest(scid_path, "5m", strategy.on_bars)
 
     print_report(results)
     plot_equity(results, title="SMA Crossover (5m bars, 10/30)")

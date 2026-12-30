@@ -17,6 +17,8 @@ class Strategy(ABC):
 
         Must return an int32 array of length num_bars with signals:
             1 = long, -1 = short, 0 = flat
+
+        The signal for bar i is filled at the open of bar i+1. It may only use bars up to i.
         """
         raise NotImplementedError
 
@@ -27,5 +29,7 @@ class Strategy(ABC):
 
         Must return an int32 array of length num_ticks with signals:
             1 = long, -1 = short, 0 = flat
+
+        The signal for tick i is filled at tick i+1. It may only use ticks up to i.
         """
         raise NotImplementedError("Tick strategy not implemented")

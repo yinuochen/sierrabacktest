@@ -1,4 +1,5 @@
-use crate::scid::{ScidFile, Tick};
+use crate::calendar::session_block_start;
+use crate::scid::ScidFile;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Bar {
@@ -38,73 +39,69 @@ impl BarInterval {
     }
 
     /// Return the bar boundary (start of the bar) for a given unix-us timestamp.
+    /// 4h and 1d bars are counted from the 18:00 Eastern session open.
     #[inline]
     pub fn bar_start(&self, timestamp_us: i64) -> i64 {
-        let secs = timestamp_us / 1_000_000;
-        let bar_secs = secs - (secs % self.0 as i64);
-        bar_secs * 1_000_000
+        let secs = timestamp_us.div_euclid(1_000_000);
+        let len = self.0 as i64;
+        let start = if len > 3600 {
+            session_block_start(secs, len)
+        } else {
+            secs - secs.rem_euclid(len)
+        };
+        start * 1_000_000
     }
 }
 
-pub fn aggregate_bars(scid: &ScidFile, interval: BarInterval) -> Vec<Bar> {
-    if scid.num_records == 0 {
-        return Vec::new();
-    }
-
-    let mut bars: Vec<Bar> = Vec::with_capacity(scid.num_records / 100);
-    let mut current_bar_start: i64 = i64::MIN;
-    let mut bar = Bar {
-        timestamp_us: 0,
-        open: 0.0,
-        high: f64::MIN,
-        low: f64::MAX,
-        close: 0.0,
-        volume: 0,
-        bid_volume: 0,
-        ask_volume: 0,
-        num_trades: 0,
-    };
+/// Aggregate records with `start_us <= timestamp < end_us` into bars.
+pub fn aggregate_bars(
+    scid: &ScidFile,
+    interval: BarInterval,
+    start_us: i64,
+    end_us: i64,
+) -> Vec<Bar> {
+    let mut bars: Vec<Bar> = Vec::new();
+    // Cached so the boundary is only recomputed when a record leaves the current bar.
+    let mut bar_end = i64::MIN;
+    let len_us = interval.0 as i64 * 1_000_000;
 
     for i in 0..scid.num_records {
-        let tick: Tick = scid.tick(i);
-        if tick.price <= 0.0 {
+        let tick = scid.tick(i);
+        let ts = tick.timestamp_us;
+        if tick.price <= 0.0 || ts < start_us || ts >= end_us {
             continue;
         }
-        let bs = interval.bar_start(tick.timestamp_us);
-
-        if bs != current_bar_start {
-            if current_bar_start != i64::MIN {
-                bars.push(bar);
-            }
-            current_bar_start = bs;
-            bar = Bar {
-                timestamp_us: bs,
-                open: tick.price,
-                high: tick.price,
-                low: tick.price,
-                close: tick.price,
-                volume: tick.volume as u64,
-                bid_volume: tick.bid_volume as u64,
-                ask_volume: tick.ask_volume as u64,
-                num_trades: tick.num_trades as u64,
-            };
+        let (open, high, low, close) = if scid.is_bar_record(i) {
+            scid.ohlc(i)
         } else {
-            if tick.price > bar.high {
-                bar.high = tick.price;
-            }
-            if tick.price < bar.low {
-                bar.low = tick.price;
-            }
-            bar.close = tick.price;
-            bar.volume += tick.volume as u64;
-            bar.bid_volume += tick.bid_volume as u64;
-            bar.ask_volume += tick.ask_volume as u64;
-            bar.num_trades += tick.num_trades as u64;
+            (tick.price, tick.price, tick.price, tick.price)
+        };
+
+        // A record stamped slightly earlier than the current bar stays in that bar,
+        // so bars never go backwards in time.
+        if bars.is_empty() || ts >= bar_end {
+            let start = interval.bar_start(ts);
+            bar_end = start + len_us;
+            bars.push(Bar {
+                timestamp_us: start,
+                open,
+                high,
+                low,
+                close,
+                volume: 0,
+                bid_volume: 0,
+                ask_volume: 0,
+                num_trades: 0,
+            });
         }
-    }
-    // Push the last bar
-    if current_bar_start != i64::MIN {
-        bars.push(bar);
+        let bar = bars.last_mut().unwrap();
+        bar.high = bar.high.max(high);
+        bar.low = bar.low.min(low);
+        bar.close = close;
+        bar.volume += tick.volume as u64;
+        bar.bid_volume += tick.bid_volume as u64;
+        bar.ask_volume += tick.ask_volume as u64;
+        bar.num_trades += tick.num_trades as u64;
     }
     bars
 }
