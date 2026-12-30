@@ -8,7 +8,7 @@ High-performance futures trading backtesting framework. The performance-critical
 - **Tick-to-bar aggregation** — 1s, 5s, 10s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d intervals
 - **Two backtest modes** — bar-based (vectorized, all bars at once) and tick-based (batched, configurable batch size)
 - **Position tracking** — state machine (Flat → Long/Short → Flat) with position flipping support
-- **Order simulation** — stops, targets, limit entries and session exits on 1-minute bars (`simulate_orders`)
+- **Order simulation** — stops, targets, limit entries and session exits on 1-minute bars, replayed tick by tick where it matters (`simulate_orders`)
 - **Realistic by default** — next-bar fills, slippage, active contract period only, and a check for strategies that use future bars
 - **Metrics** — Sharpe ratio (daily), max drawdown, profit factor, win rate, per-side breakdowns, equity curve
 - **Reporting** — console summary and equity/drawdown chart generation
@@ -96,7 +96,7 @@ bars  = load_bars("data/ESU24_FUT_CME.scid", "1m")  # aggregated bars
 |---|---|
 | `run_backtest(path, interval, callback, commission=5.0, point_value=None, slippage_ticks=1.0, trade_window="active", check_lookahead=True)` | Run bar-based backtest |
 | `run_tick_backtest(path, callback, batch_size=100000, commission=5.0, point_value=None, trade_window="active")` | Run tick-based backtest |
-| `simulate_orders(...)` | Simulate orders with stops and targets on 1-minute bars |
+| `simulate_orders(...)` | Simulate market, limit and breakout (trigger) orders with stops and targets on 1-minute bars. Pass `ticks=path` to settle fills from the ticks in the same `.scid` file |
 | `load_scid(path)` | Load raw ticks as dict of numpy arrays |
 | `load_bars(path, interval, start=None, end=None)` | Load aggregated bars as dict of numpy arrays |
 | `print_report(results)` | Print formatted results to console |

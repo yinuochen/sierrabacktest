@@ -161,8 +161,19 @@ fn run_ticks(
 }
 
 /// Simulate entry orders with stops, targets and session exits on 1-minute bars.
+/// `ticks` optionally names the .scid file the bars came from. Minutes in which an order, stop,
+/// target or cancel level is reached are then replayed tick by tick, and `on_ticks` says which
+/// trades were decided by ticks alone.
 /// All times are Unix microseconds. Returns a dict of arrays, one row per trade.
+///
+/// `conditions` optionally gives (trigger, cancel_low, cancel_high, after_stop) for each order,
+/// NaN for no price.
+/// A triggered order enters once price trades at `trigger`, or starts waiting at its limit then.
+/// An unfilled order is cancelled once price trades at or beyond a cancel level.
+/// An `after_stop` order only starts waiting once a trade that day has been stopped out.
 #[pyfunction]
+#[pyo3(signature = (ts, open, high, low, close, orders, exits, tick, slippage_ticks, commission,
+                    point_value, max_per_day, conditions=None, ticks=None))]
 #[allow(clippy::too_many_arguments)]
 fn simulate_orders<'py>(
     py: Python<'py>,
@@ -178,9 +189,13 @@ fn simulate_orders<'py>(
     commission: f64,
     point_value: f64,
     max_per_day: usize,
+    conditions: Option<Vec<(f64, f64, f64, bool)>>,
+    ticks: Option<&str>,
 ) -> PyResult<Py<PyDict>> {
     let err = |m: &str| pyo3::exceptions::PyValueError::new_err(m.to_string());
+    let file = ticks.map(ScidFile::open).transpose().map_err(pyo3::exceptions::PyIOError::new_err)?;
     let bars = simulate::Minutes {
+        ticks: file.as_ref(),
         ts: ts.as_slice()?,
         open: open.as_slice()?,
         high: high.as_slice()?,
@@ -194,16 +209,25 @@ fn simulate_orders<'py>(
     if bars.ts.windows(2).any(|w| w[0] >= w[1]) {
         return Err(err("Bar times must be strictly increasing"));
     }
+    let conditions = conditions.unwrap_or_else(|| vec![(f64::NAN, f64::NAN, f64::NAN, false); orders.len()]);
+    if conditions.len() != orders.len() {
+        return Err(err("conditions needs one row per order"));
+    }
     let orders: Vec<simulate::Order> = orders
         .into_iter()
-        .map(|(ready_us, last_entry_us, flat_us, side, limit, stop, target)| simulate::Order {
+        .zip(conditions)
+        .map(|((ready_us, last_entry_us, flat_us, side, limit, stop, target), (trigger, cancel_low, cancel_high, after_stop))| simulate::Order {
             ready_us,
             last_entry_us,
             flat_us,
             side,
+            trigger,
             limit,
             stop,
             target,
+            cancel_low,
+            cancel_high,
+            after_stop,
         })
         .collect();
     if orders.iter().any(|o| o.side.abs() != 1) {
@@ -218,7 +242,7 @@ fn simulate_orders<'py>(
         return Err(err("Exits must be sorted by time"));
     }
     let costs = simulate::Costs { tick, slippage_ticks, commission, point_value };
-    let fills = simulate::simulate(&bars, &orders, &exits, &costs, max_per_day);
+    let fills = simulate::simulate(&bars, &orders, &exits, &costs, max_per_day).map_err(|e| err(&e))?;
 
     let d = PyDict::new(py);
     let col = |f: fn(&simulate::Fill) -> f64| PyArray1::from_vec(py, fills.iter().map(f).collect());
@@ -230,6 +254,7 @@ fn simulate_orders<'py>(
     d.set_item("pnl", col(|f| f.pnl))?;
     d.set_item("mae", col(|f| f.mae))?;
     d.set_item("mfe", col(|f| f.mfe))?;
+    d.set_item("on_ticks", PyArray1::from_vec(py, fills.iter().map(|f| f.on_ticks).collect()))?;
     d.set_item("reason", fills.iter().map(|f| f.reason).collect::<Vec<_>>())?;
     Ok(d.into())
 }
