@@ -118,6 +118,25 @@ impl ScidFile {
         open > 0.0
     }
 
+    /// Index of the first record stamped at or after `us`. Records can be slightly out of
+    /// order, so the search ends with a scan of the records just before the one it finds.
+    pub fn first_at(&self, us: i64) -> usize {
+        let at = |i: usize| {
+            let t = self.raw_record(i).sc_datetime;
+            t - EPOCH_OFFSET_US
+        };
+        let (mut low, mut high) = (0, self.num_records);
+        while low < high {
+            let mid = (low + high) / 2;
+            if at(mid) < us {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        (low.saturating_sub(10_000)..low).find(|&i| at(i) >= us).unwrap_or(low)
+    }
+
     /// (open, high, low, close) of a record that is already a price bar.
     #[inline]
     pub fn ohlc(&self, index: usize) -> (f64, f64, f64, f64) {
