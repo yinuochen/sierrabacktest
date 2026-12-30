@@ -1,10 +1,12 @@
 mod bar;
+mod calendar;
 mod engine;
 mod metrics;
 mod position;
 mod scid;
+mod simulate;
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -52,13 +54,25 @@ fn load_scid(py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {
     Ok(d.into())
 }
 
+fn to_us(secs: Option<f64>, default: i64) -> i64 {
+    secs.map_or(default, |s| (s * 1_000_000.0).round() as i64)
+}
+
 /// Load SCID data aggregated into bars. Returns dict of numpy arrays.
+/// Only records with start <= time < end (Unix seconds) are read into bars.
 #[pyfunction]
-fn load_bars(py: Python<'_>, path: &str, interval: &str) -> PyResult<Py<PyDict>> {
+#[pyo3(signature = (path, interval, start=None, end=None))]
+fn load_bars(
+    py: Python<'_>,
+    path: &str,
+    interval: &str,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> PyResult<Py<PyDict>> {
     let scid = ScidFile::open(path).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?;
     let bar_interval =
         BarInterval::from_str(interval).map_err(|e| pyo3::exceptions::PyValueError::new_err(e))?;
-    let bars = aggregate_bars(&scid, bar_interval);
+    let bars = aggregate_bars(&scid, bar_interval, to_us(start, i64::MIN), to_us(end, i64::MAX));
 
     let n = bars.len();
     let mut timestamps = Vec::with_capacity(n);
@@ -95,37 +109,129 @@ fn load_bars(py: Python<'_>, path: &str, interval: &str) -> PyResult<Py<PyDict>>
     Ok(d.into())
 }
 
-/// Run a bar-based backtest with a Python strategy callback.
-/// point_value: dollar value per 1.0 point move (ES=50, NQ=20)
+/// Bar-based backtest. Called through backtest.run_backtest, which fills in the defaults.
 #[pyfunction]
-#[pyo3(signature = (path, interval, callback, commission=0.0, point_value=50.0))]
-fn run_backtest(
+#[allow(clippy::too_many_arguments)]
+fn run_bars(
     py: Python<'_>,
     path: &str,
     interval: &str,
     callback: &Bound<'_, PyAny>,
     commission: f64,
     point_value: f64,
+    slippage: f64,
+    initial_capital: f64,
+    trade_start: Option<f64>,
+    trade_end: Option<f64>,
 ) -> PyResult<Py<PyDict>> {
-    let results = engine::run_bar_backtest(py, path, interval, callback, commission, point_value)?;
-    results_to_dict(py, results)
+    let cfg = engine::Settings {
+        commission,
+        point_value,
+        slippage,
+        initial_capital,
+        trade_start_us: to_us(trade_start, i64::MIN),
+        trade_end_us: to_us(trade_end, i64::MAX),
+    };
+    results_to_dict(py, engine::run_bar_backtest(py, path, interval, callback, &cfg)?)
 }
 
-/// Run a tick-based backtest with a Python strategy callback.
-/// point_value: dollar value per 1.0 point move (ES=50, NQ=20)
+/// Tick-based backtest. Called through backtest.run_tick_backtest.
 #[pyfunction]
-#[pyo3(signature = (path, callback, batch_size=100000, commission=0.0, point_value=50.0))]
-fn run_tick_backtest(
+#[allow(clippy::too_many_arguments)]
+fn run_ticks(
     py: Python<'_>,
     path: &str,
     callback: &Bound<'_, PyAny>,
     batch_size: usize,
     commission: f64,
     point_value: f64,
+    initial_capital: f64,
+    trade_start: Option<f64>,
+    trade_end: Option<f64>,
 ) -> PyResult<Py<PyDict>> {
-    let results =
-        engine::run_tick_backtest(py, path, batch_size, callback, commission, point_value)?;
-    results_to_dict(py, results)
+    let cfg = engine::Settings {
+        commission,
+        point_value,
+        slippage: 0.0,
+        initial_capital,
+        trade_start_us: to_us(trade_start, i64::MIN),
+        trade_end_us: to_us(trade_end, i64::MAX),
+    };
+    results_to_dict(py, engine::run_tick_backtest(py, path, batch_size, callback, &cfg)?)
+}
+
+/// Simulate entry orders with stops, targets and session exits on 1-minute bars.
+/// All times are Unix microseconds. Returns a dict of arrays, one row per trade.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn simulate_orders<'py>(
+    py: Python<'py>,
+    ts: PyReadonlyArray1<'py, i64>,
+    open: PyReadonlyArray1<'py, f64>,
+    high: PyReadonlyArray1<'py, f64>,
+    low: PyReadonlyArray1<'py, f64>,
+    close: PyReadonlyArray1<'py, f64>,
+    orders: Vec<(i64, i64, i64, i32, f64, f64, f64)>,
+    exits: Vec<(i64, i32)>,
+    tick: f64,
+    slippage_ticks: f64,
+    commission: f64,
+    point_value: f64,
+    max_per_day: usize,
+) -> PyResult<Py<PyDict>> {
+    let err = |m: &str| pyo3::exceptions::PyValueError::new_err(m.to_string());
+    let bars = simulate::Minutes {
+        ts: ts.as_slice()?,
+        open: open.as_slice()?,
+        high: high.as_slice()?,
+        low: low.as_slice()?,
+        close: close.as_slice()?,
+    };
+    let n = bars.ts.len();
+    if [bars.open.len(), bars.high.len(), bars.low.len(), bars.close.len()].iter().any(|&l| l != n) {
+        return Err(err("Bar arrays have different lengths"));
+    }
+    if bars.ts.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(err("Bar times must be strictly increasing"));
+    }
+    let orders: Vec<simulate::Order> = orders
+        .into_iter()
+        .map(|(ready_us, last_entry_us, flat_us, side, limit, stop, target)| simulate::Order {
+            ready_us,
+            last_entry_us,
+            flat_us,
+            side,
+            limit,
+            stop,
+            target,
+        })
+        .collect();
+    if orders.iter().any(|o| o.side.abs() != 1) {
+        return Err(err("Order side must be 1 or -1"));
+    }
+    if orders.windows(2).any(|w| w[0].ready_us > w[1].ready_us) {
+        return Err(err("Orders must be sorted by time"));
+    }
+    let exits: Vec<simulate::Exit> =
+        exits.into_iter().map(|(ready_us, side)| simulate::Exit { ready_us, side }).collect();
+    if exits.windows(2).any(|w| w[0].ready_us > w[1].ready_us) {
+        return Err(err("Exits must be sorted by time"));
+    }
+    let costs = simulate::Costs { tick, slippage_ticks, commission, point_value };
+    let fills = simulate::simulate(&bars, &orders, &exits, &costs, max_per_day);
+
+    let d = PyDict::new(py);
+    let col = |f: fn(&simulate::Fill) -> f64| PyArray1::from_vec(py, fills.iter().map(f).collect());
+    d.set_item("order", PyArray1::from_vec(py, fills.iter().map(|f| f.order as i64).collect()))?;
+    d.set_item("entry_us", PyArray1::from_vec(py, fills.iter().map(|f| f.entry_us).collect()))?;
+    d.set_item("exit_us", PyArray1::from_vec(py, fills.iter().map(|f| f.exit_us).collect()))?;
+    d.set_item("entry_price", col(|f| f.entry_price))?;
+    d.set_item("exit_price", col(|f| f.exit_price))?;
+    d.set_item("pnl", col(|f| f.pnl))?;
+    d.set_item("mae", col(|f| f.mae))?;
+    d.set_item("mfe", col(|f| f.mfe))?;
+    d.set_item("reason", fills.iter().map(|f| f.reason).collect::<Vec<_>>())?;
+    Ok(d.into())
 }
 
 fn results_to_dict(py: Python<'_>, results: engine::BacktestResults) -> PyResult<Py<PyDict>> {
@@ -187,7 +293,8 @@ fn results_to_dict(py: Python<'_>, results: engine::BacktestResults) -> PyResult
 fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_scid, m)?)?;
     m.add_function(wrap_pyfunction!(load_bars, m)?)?;
-    m.add_function(wrap_pyfunction!(run_backtest, m)?)?;
-    m.add_function(wrap_pyfunction!(run_tick_backtest, m)?)?;
+    m.add_function(wrap_pyfunction!(run_bars, m)?)?;
+    m.add_function(wrap_pyfunction!(run_ticks, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_orders, m)?)?;
     Ok(())
 }

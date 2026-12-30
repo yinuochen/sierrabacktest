@@ -8,6 +8,13 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = ["numpy", "matplotlib"]
 
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+# Rebuild when the Rust or Python sources change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }, { file = "python/backtest/*.py" }]
+
 [tool.maturin]
 features = ["pyo3/extension-module"]
 python-source = "python"

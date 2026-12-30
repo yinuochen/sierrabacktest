@@ -57,12 +57,17 @@ impl ScidFile {
             return Err("Invalid SCID magic bytes".into());
         }
 
-        let data_len = mmap.len() - HEADER_SIZE;
-        if data_len % RECORD_SIZE != 0 {
+        let field = |at: usize| u32::from_le_bytes(mmap[at..at + 4].try_into().unwrap()) as usize;
+        if field(4) != HEADER_SIZE || field(8) != RECORD_SIZE {
             return Err(format!(
-                "Data length {data_len} not divisible by record size {RECORD_SIZE}"
+                "Unsupported SCID layout: header {} bytes, record {} bytes",
+                field(4),
+                field(8)
             ));
         }
+
+        // Sierra Chart may be part way through writing the last record; ignore it.
+        let data_len = mmap.len() - HEADER_SIZE;
         let num_records = data_len / RECORD_SIZE;
         let ptr = mmap.as_ptr();
 
@@ -105,7 +110,19 @@ impl ScidFile {
         }
     }
 
-    pub fn ticks(&self) -> Vec<Tick> {
-        (0..self.num_records).map(|i| self.tick(i)).collect()
+    /// Tick records store 0 or a negative marker in `open`. A positive value means
+    /// the record is already a price bar, with real open/high/low/close fields.
+    #[inline]
+    pub fn is_bar_record(&self, index: usize) -> bool {
+        let open = self.raw_record(index).open;
+        open > 0.0
+    }
+
+    /// (open, high, low, close) of a record that is already a price bar.
+    #[inline]
+    pub fn ohlc(&self, index: usize) -> (f64, f64, f64, f64) {
+        let r = self.raw_record(index);
+        let (o, h, l, c) = (r.open, r.high, r.low, r.close);
+        (o as f64 / 100.0, h as f64 / 100.0, l as f64 / 100.0, c as f64 / 100.0)
     }
 }

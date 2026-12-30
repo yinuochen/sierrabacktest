@@ -3,25 +3,42 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::bar::{aggregate_bars, BarInterval};
-use crate::metrics::{compute_metrics, BacktestMetrics};
-use crate::position::PositionTracker;
+use crate::metrics::{compute_metrics, BacktestMetrics, Equity};
+use crate::position::{PositionTracker, Side};
 use crate::scid::ScidFile;
 
-/// Run a bar-based backtest. The Python callback receives dict-of-arrays for all bars
-/// up to the current index and returns a signal (1=long, -1=short, 0=flat).
+pub struct Settings {
+    pub commission: f64,
+    pub point_value: f64,
+    /// Added to buys and taken from sells, in price points (bar mode only)
+    pub slippage: f64,
+    pub initial_capital: f64,
+    /// Positions are only held for signals known in this window (Unix microseconds)
+    pub trade_start_us: i64,
+    pub trade_end_us: i64,
+}
+
+fn parse_signals(raw: &[i32]) -> PyResult<Vec<Side>> {
+    raw.iter()
+        .map(|&s| Side::from_signal(s).map_err(pyo3::exceptions::PyValueError::new_err))
+        .collect()
+}
+
+/// Run a bar-based backtest. The Python callback receives every bar at once and returns
+/// one signal per bar (1=long, -1=short, 0=flat). A signal is acted on at the open of the
+/// next bar, because it is only known once its own bar has closed.
 pub fn run_bar_backtest(
     py: Python<'_>,
     path: &str,
     interval: &str,
     callback: &Bound<'_, PyAny>,
-    commission: f64,
-    point_value: f64,
+    cfg: &Settings,
 ) -> PyResult<BacktestResults> {
     let scid = ScidFile::open(path).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?;
     let bar_interval =
         BarInterval::from_str(interval).map_err(|e| pyo3::exceptions::PyValueError::new_err(e))?;
 
-    let bars = aggregate_bars(&scid, bar_interval);
+    let bars = aggregate_bars(&scid, bar_interval, i64::MIN, i64::MAX);
     if bars.is_empty() {
         return Err(pyo3::exceptions::PyValueError::new_err("No bars generated"));
     }
@@ -82,36 +99,53 @@ pub fn run_bar_backtest(
         )));
     }
 
-    // Simulate
-    let mut tracker = PositionTracker::new(commission, point_value);
+    let signals = parse_signals(&signals)?;
+    let mut tracker = PositionTracker::new(cfg.commission, cfg.point_value);
+    let mut equity = Equity::default();
     for (i, bar) in bars.iter().enumerate() {
-        tracker.process_signal(signals[i], bar.close, bar.timestamp_us);
+        let in_window = bar.timestamp_us >= cfg.trade_start_us && bar.timestamp_us < cfg.trade_end_us;
+        let desired = if i > 0 && in_window { signals[i - 1] } else { Side::Flat };
+        tracker.move_to(desired, bar.open + cfg.slippage, bar.open - cfg.slippage, bar.timestamp_us);
+        let worst = tracker.worst_equity(bar.high, bar.low);
+        if i + 1 == n {
+            let end = bar.timestamp_us + bar_interval.0 as i64 * 1_000_000;
+            tracker.move_to(Side::Flat, bar.close + cfg.slippage, bar.close - cfg.slippage, end);
+        }
+        if in_window {
+            equity.push(bar.timestamp_us, tracker.equity(bar.close), worst);
+        } else if let Some(last) = equity.close.last_mut() {
+            *last = tracker.running_pnl;
+        }
     }
-    // Close any open position at end
-    let last = bars.last().unwrap();
-    tracker.close_position(last.close, last.timestamp_us);
 
-    let metrics = compute_metrics(&tracker.trades, &tracker.equity_curve);
-
-    Ok(BacktestResults {
-        metrics,
-        trades: tracker.trades,
-        equity_curve: tracker.equity_curve,
-    })
+    let metrics = compute_metrics(&tracker.trades, &equity, cfg.initial_capital);
+    Ok(BacktestResults { metrics, trades: tracker.trades, equity_curve: equity.close })
 }
 
-/// Run a tick-based backtest. Sends batches of ticks to the callback.
+/// Run a tick-based backtest. Sends batches of ticks to the callback. A signal is acted
+/// on at the next tick: buys pay the ask and sells receive the bid.
 pub fn run_tick_backtest(
     py: Python<'_>,
     path: &str,
     batch_size: usize,
     callback: &Bound<'_, PyAny>,
-    commission: f64,
-    point_value: f64,
+    cfg: &Settings,
 ) -> PyResult<BacktestResults> {
     let scid = ScidFile::open(path).map_err(|e| pyo3::exceptions::PyIOError::new_err(e))?;
 
-    let mut tracker = PositionTracker::new(commission, point_value);
+    if batch_size == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("batch_size must be at least 1"));
+    }
+    if scid.num_records > 0 && scid.is_bar_record(0) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "This file holds price bars, not ticks. Use run_backtest instead",
+        ));
+    }
+
+    let mut tracker = PositionTracker::new(cfg.commission, cfg.point_value);
+    let mut equity = Equity::default();
+    let mut pending = Side::Flat;
+    let mut last: Option<Quote> = None;
     let total = scid.num_records;
     let mut offset = 0usize;
 
@@ -168,33 +202,59 @@ pub fn run_tick_backtest(
             )));
         }
 
-        // Process signals
+        let signals = parse_signals(&signals)?;
         let mut tick_idx = 0;
         for i in offset..end {
             let tick = scid.tick(i);
             if tick.price <= 0.0 {
                 continue;
             }
-            tracker.process_signal(signals[tick_idx], tick.price, tick.timestamp_us);
+            let q = Quote::new(&tick);
+            let in_window = q.time_us >= cfg.trade_start_us && q.time_us < cfg.trade_end_us;
+            tracker.move_to(if in_window { pending } else { Side::Flat }, q.buy, q.sell, q.time_us);
+            if in_window {
+                let value = tracker.equity(q.price);
+                equity.push(q.time_us, value, value);
+            } else if let Some(v) = equity.close.last_mut() {
+                *v = tracker.running_pnl;
+            }
+            pending = signals[tick_idx];
+            last = Some(q);
             tick_idx += 1;
         }
 
         offset = end;
     }
 
-    // Close any open position
-    if total > 0 {
-        let last = scid.tick(total - 1);
-        tracker.close_position(last.price, last.timestamp_us);
+    // Close any open position at the last valid tick
+    if let Some(q) = last {
+        tracker.move_to(Side::Flat, q.buy, q.sell, q.time_us);
+        if let Some(v) = equity.close.last_mut() {
+            *v = tracker.running_pnl;
+        }
     }
 
-    let metrics = compute_metrics(&tracker.trades, &tracker.equity_curve);
+    let metrics = compute_metrics(&tracker.trades, &equity, cfg.initial_capital);
+    Ok(BacktestResults { metrics, trades: tracker.trades, equity_curve: equity.close })
+}
 
-    Ok(BacktestResults {
-        metrics,
-        trades: tracker.trades,
-        equity_curve: tracker.equity_curve,
-    })
+struct Quote {
+    time_us: i64,
+    price: f64,
+    buy: f64,
+    sell: f64,
+}
+
+impl Quote {
+    /// Uses the trade price when the recorded bid or ask is missing.
+    fn new(t: &crate::scid::Tick) -> Self {
+        Quote {
+            time_us: t.timestamp_us,
+            price: t.price,
+            buy: if t.ask > 0.0 { t.ask.max(t.price) } else { t.price },
+            sell: if t.bid > 0.0 { t.bid.min(t.price) } else { t.price },
+        }
+    }
 }
 
 pub struct BacktestResults {

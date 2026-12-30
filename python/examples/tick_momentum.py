@@ -18,6 +18,7 @@ class TickMomentum(Strategy):
         self.threshold = threshold
         self._cum_bid = 0.0
         self._cum_ask = 0.0
+        self._ticks_seen = 0
 
     def on_bars(self, bars):
         raise NotImplementedError("This is a tick-based strategy")
@@ -28,14 +29,14 @@ class TickMomentum(Strategy):
         n = int(ticks["num_ticks"])
         signals = np.zeros(n, dtype=np.int32)
 
-        # Rolling volume imbalance
+        # Rolling volume imbalance. Volume at the ask is buyers, volume at the bid is sellers.
         for i in range(n):
             self._cum_bid += bid_vol[i]
             self._cum_ask += ask_vol[i]
 
             total = self._cum_bid + self._cum_ask
             if total > 0:
-                imbalance = (self._cum_bid - self._cum_ask) / total
+                imbalance = (self._cum_ask - self._cum_bid) / total
             else:
                 imbalance = 0.0
 
@@ -47,7 +48,8 @@ class TickMomentum(Strategy):
                 signals[i] = 0
 
             # Decay: reset accumulators periodically
-            if (i + 1) % self.lookback == 0:
+            self._ticks_seen += 1
+            if self._ticks_seen % self.lookback == 0:
                 self._cum_bid = 0.0
                 self._cum_ask = 0.0
 
@@ -73,7 +75,6 @@ def main():
         scid_path,
         strategy.on_ticks,
         batch_size=100_000,
-        commission=2.50,
     )
 
     print_report(results)
